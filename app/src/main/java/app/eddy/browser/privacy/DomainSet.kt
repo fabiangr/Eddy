@@ -297,8 +297,9 @@ internal class DomainSet private constructor(
  * Calls [action] for [host] and every parent domain down to the last two labels: a rule for `golem.de`
  * also decides for `www.golem.de`. Inline, because this runs per request and per lookup.
  *
- * It lives next to [DomainSet] because both the request blocker and the element-hiding rules read the
- * lists this way; two copies of the chain would be two places to get the label counting wrong.
+ * It lives next to [DomainSet] because it is the same rule the blocker applies when it compares every
+ * suffix of a host, only with Strings: the element-hiding lookups need a domain name to index their maps.
+ * Two copies of the chain would be two places to get the label counting wrong.
  */
 internal inline fun forEachParentDomain(host: String, action: (String) -> Unit) {
     var h = host.lowercase()

@@ -32,6 +32,30 @@ internal object CompiledRules {
     /** Larger than any real list: a corrupt counter must not make us allocate gigabytes. */
     private const val MAX_COUNT = 2_000_000
 
+    /** A temporary file older than this belongs to a write that was killed, not to one that is running. */
+    private const val STALE_TEMP_MS = 60L * 60 * 1000
+
+    /**
+     * Removes temporary files a killed write left behind. [write] deletes its own when it fails, but a process
+     * that dies mid-write leaves one, and nothing else would ever remove it. Only files older than
+     * [STALE_TEMP_MS] are touched: a write that runs right now keeps its file.
+     */
+    fun deleteTemporaries(directory: File) {
+        val cutoff = System.currentTimeMillis() - STALE_TEMP_MS
+        for (file in directory.listFiles().orEmpty()) {
+            if (file.name.endsWith(".tmp") && file.lastModified() < cutoff) file.delete()
+        }
+    }
+
+    /**
+     * Names of the files this format writes. The version is part of the name, so a new layout starts from an
+     * empty cache instead of reading its predecessor's bytes - and the format is the only place that has to
+     * know which version is current.
+     */
+    fun mergedName() = "rules.v$VERSION.bin"
+
+    fun segmentName(listId: String) = "$listId.v$VERSION.seg"
+
     class Snapshot(
         val listIds: List<String>,
         val ads: DomainSet,
