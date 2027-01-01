@@ -70,6 +70,12 @@ class ContentBlockerTest {
         }
     }
 
+    @Test fun refusesDomainsLongerThanADnsName() {
+        // A host of 254 chars would be dropped when the set is written, so it must not be accepted here.
+        assertNull(ContentBlocker.parseLine("||" + "a".repeat(250) + ".com^"))
+        assertNull(ContentBlocker.parseLine("a".repeat(254) + ".com"))
+    }
+
     @Test fun firstPartyRequestsAreNeverThirdParty() {
         assertFalse(ContentBlocker.isThirdParty("cdn.example.com", "www.example.com"))
         assertTrue(ContentBlocker.isThirdParty("ads.tracker.net", "www.example.com"))

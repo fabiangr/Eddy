@@ -261,27 +261,11 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
             return candidate.takeIf { isDomain(it) && it != "localhost.localdomain" }
         }
 
-        /**
-         * Calls [action] for [host] and every parent domain down to the last two labels: a rule for `golem.de`
-         * also decides for `www.golem.de`. Inline, because this runs per request and per lookup.
-         */
-        internal inline fun forEachParentDomain(host: String, action: (String) -> Unit) {
-            var h = host.lowercase()
-            while (true) {
-                action(h)
-                val dot = h.indexOf('.')
-                if (dot < 0) return
-                val rest = h.substring(dot + 1)
-                if (!rest.contains('.')) {
-                    action(rest)
-                    return
-                }
-                h = rest
-            }
-        }
-
         // Runs on every line of every list; a regex here costs seconds at startup on Android.
-        internal fun isDomain(s: String): Boolean = '.' in s && s.any { it !in '0'..'9' && it != '.' } &&
+        // The length bound is the DNS one, and it is also what a stored host can carry: a longer entry would
+        // be dropped when the set is written, so it must not be accepted here either.
+        internal fun isDomain(s: String): Boolean = s.length in 1..253 && '.' in s &&
+            s.any { it !in '0'..'9' && it != '.' } &&
             s.split('.').all { label ->
                 label.isNotEmpty() && label.first() != '-' && label.last() != '-' &&
                     label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
