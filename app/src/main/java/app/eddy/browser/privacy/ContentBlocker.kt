@@ -51,6 +51,7 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
     private val cacheDir = File(context.filesDir, "filters").apply { mkdirs() }
 
     private val _ruleCount = MutableStateFlow(0)
+    /** Hosts in the current set, not rules of every kind: the settings screen shows this number. */
     val ruleCount: StateFlow<Int> = _ruleCount
     private val _updating = MutableStateFlow(false)
     val updating: StateFlow<Boolean> = _updating
@@ -161,7 +162,7 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
             }
         }
         val merged = merge(snapshots)
-        val ids = enabled.map { it.id }.sorted()
+        val ids = enabledIds(lists)
         runCatching { CompiledRules.write(mergedFile(), buildStamp(), ids, merged.ads, merged.trackers,
             merged.adUrls, merged.trackerUrls, merged.cosmetic) }
             .onFailure { Log.w("ContentBlocker", "rule set not compiled: $it", it) }
@@ -223,14 +224,16 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
         failures
     }
 
-    fun cachedRuleCount(list: FilterList): Int =
-        if (list.url.startsWith(ASSET_PREFIX)) -1 else lineCountFile(list).takeIf { it.exists() }?.let { f ->
-            runCatching { f.readText().trim().toInt() }.getOrDefault(0)
-        } ?: 0
+    fun cachedRuleCount(list: FilterList): Int {
+        // A bundled list is parsed out of the APK, so it has no count of its own.
+        if (list.url.startsWith(ASSET_PREFIX)) return -1
+        // 0 when the file is missing or damaged: the settings screen shows what it can read.
+        return runCatching { ruleCountFile(list).readText().trim().toInt() }.getOrDefault(0)
+    }
 
     fun deleteCache(list: FilterList) {
         segmentFile(list).delete()
-        lineCountFile(list).delete()
+        ruleCountFile(list).delete()
         etagFile(list).delete()
         for (file in legacyFiles(list)) file.delete()
         // The merged set still carries this list's rules. Dropping it here keeps that from depending on the
@@ -259,8 +262,8 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
     /** The parsed form of one list. A start reads the merged file; a merge reads the segments. */
     private fun segmentFile(list: FilterList) = File(cacheDir, CompiledRules.segmentName(fileId(list)))
 
-    /** Source lines of the list, for the "n rules" line in the settings. */
-    private fun lineCountFile(list: FilterList) = File(cacheDir, "${fileId(list)}.lines")
+    /** Rules of the list, for the "n rules" line in the settings. */
+    private fun ruleCountFile(list: FilterList) = File(cacheDir, "${fileId(list)}.count")
 
     /** What the server said about the version we hold, so the next check can be a conditional GET. */
     private fun etagFile(list: FilterList) = File(cacheDir, "${fileId(list)}.etag")
@@ -268,6 +271,9 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
     private fun writeSegment(list: FilterList, snapshot: CompiledRules.Snapshot) {
         CompiledRules.write(segmentFile(list), buildStamp(), listOf(list.id), snapshot.ads, snapshot.trackers,
             snapshot.adUrls, snapshot.trackerUrls, snapshot.cosmetic)
+        // Written here as well, so a list migrated from a text cache does not show up as 0 rules until
+        // its next download, and so the number in the settings is rules instead of source lines.
+        ruleCountFile(list).writeText(snapshot.ruleCount.toString())
     }
 
     /** The whole rule set as written by the last rebuild: nothing in it depends on the page. */
@@ -290,28 +296,16 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
         // file compares equal and leaves the older set in place until the next rebuild. Reading the merged
         // file is what makes the alternative - a stamp inside every segment - more expensive than the risk.
         if (file.lastModified() < newerSegmentTime(lists)) return false
-        val snapshot = CompiledRules.read(file, buildStamp()) ?: return false
-        // Domains and element hiding are what a page waits for; the 14 600 URL rules cost another 300 ms
-        // and block nothing that the domain sets do not already cover in the first moments.
-        install(Rules(snapshot.ads, snapshot.trackers, cosmetic = snapshot.cosmetic))
-        fillNetworkRules(snapshot, generation)
+        val snapshot = CompiledRules.read(file, buildStamp(), enabledIds(lists)) ?: return false
+        // The URL rules carry the @@ exceptions, so they have to be there before the first page asks:
+        // a request the lists allow must not be blocked because the rule set arrived in two steps.
+        install(Rules(snapshot.ads, snapshot.trackers, NetworkRules(snapshot.adUrls),
+            NetworkRules(snapshot.trackerUrls), snapshot.cosmetic))
         return true
     }
 
-    /**
-     * Parses the URL rules after the rule set is already live. 14 600 lines of Adblock syntax cost about
-     * 300 ms; nothing on screen depends on them, so they arrive a moment after the first page.
-     */
-    private fun fillNetworkRules(snapshot: CompiledRules.Snapshot, atGeneration: Int) {
-        if (snapshot.adUrls.isEmpty() && snapshot.trackerUrls.isEmpty()) return
-        scope.launch(Dispatchers.Default) {
-            val adRules = NetworkRules(snapshot.adUrls)
-            val trackerRules = NetworkRules(snapshot.trackerUrls)
-            // A reload in the meantime owns the rule set; patching it would mix two list versions.
-            if (generation != atGeneration) return@launch
-            rules = rules.copy(adUrls = adRules, trackerUrls = trackerRules)
-        }
-    }
+    /** The lists a merged file has to have been built from; the order does not matter, [CompiledRules.write] sorts them. */
+    private fun enabledIds(lists: List<FilterList>) = lists.filter { it.enabled }.map { it.id }
 
     private fun newerSegmentTime(lists: List<FilterList>): Long {
         var newest = 0L
@@ -384,8 +378,11 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
         conn.readTimeout = 30_000
         conn.setRequestProperty("Accept-Encoding", "gzip")
         try {
-            // Only ask conditionally when we still hold the parse of that list.
-            val stored = etag.takeIf { it.isFile && segmentFile(list).isFile }?.readText()?.trim().orEmpty()
+            // Only ask conditionally when we still hold a readable parse of that list: a segment we
+            // cannot read would answer 304 for ever, and the list would stay missing until it changes
+            // upstream.
+            val segmentReadable = CompiledRules.readSegment(segmentFile(list)) != null
+            val stored = etag.takeIf { segmentReadable && it.isFile }?.readText()?.trim().orEmpty()
             if (stored.isNotEmpty()) conn.setRequestProperty("If-None-Match", stored)
             if (conn.responseCode == HttpURLConnection.HTTP_NOT_MODIFIED) return false
             check(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
@@ -397,9 +394,9 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
             val parsed = raw.bufferedReader().use { reader ->
                 parse(reader.lineSequence().onEach { lines++ }, list.tracker)
             }
-            check(parsed.ads.size + parsed.trackers.size > 0) { "empty list" }
+            // Every rule type counts: a list with nothing but URL or element-hiding rules is not empty.
+            check(parsed.ruleCount > 0) { "empty list" }
             writeSegment(list, parsed)
-            lineCountFile(list).writeText(lines.toString())
             conn.getHeaderField("ETag")?.takeIf { it.isNotBlank() }?.let { etag.writeText(it) }
             // The text caches of the older version are superseded by the segment.
             for (file in legacyFiles(list)) file.delete()

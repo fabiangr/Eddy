@@ -63,7 +63,13 @@ internal object CompiledRules {
         val adUrls: List<String>,
         val trackerUrls: List<String>,
         val cosmetic: CosmeticRules,
-    )
+    ) {
+        /**
+         * Rules of every kind, which is what the list screen reports for a list. Counting only the
+         * domains would call a list with nothing but URL or element-hiding rules empty.
+         */
+        val ruleCount: Int get() = ads.size + trackers.size + adUrls.size + trackerUrls.size + cosmetic.size
+    }
 
     /**
      * Writes [file] atomically. [appStamp] ties the file to the installed build: the bundled lists live in
@@ -82,28 +88,41 @@ internal object CompiledRules {
         // Its own temp file and an atomic replace: two rule sets can be compiled at the same time (a
         // reload and a list update), and neither may delete the other's finished file.
         val tmp = File.createTempFile(file.name, ".tmp", file.parentFile)
-        DataOutputStream(BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { out ->
-            out.writeInt(VERSION)
-            out.writeLong(appStamp)
-            out.writeInt(listIds.size)
-            for (id in listIds) out.str(id)
-            writeDomainSet(out, ads)
-            writeDomainSet(out, trackers)
-            writeStrings(out, adUrls)
-            writeStrings(out, trackerUrls)
-            writeCosmetic(out, cosmetic)
-        }
         try {
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: AtomicMoveNotSupportedException) {
-            // A provider without an atomic move: the temporary file lies in the same directory, so this
-            // is the same move with the only guarantee that platform offers.
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            DataOutputStream(BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { out ->
+                out.writeInt(VERSION)
+                out.writeLong(appStamp)
+                out.writeInt(listIds.size)
+                for (id in listIds.sorted()) out.str(id)
+                writeDomainSet(out, ads)
+                writeDomainSet(out, trackers)
+                writeStrings(out, adUrls)
+                writeStrings(out, trackerUrls)
+                writeCosmetic(out, cosmetic)
+            }
+            try {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: AtomicMoveNotSupportedException) {
+                // A provider without an atomic move: the temporary file lies in the same directory, so
+                // this is the same move with the only guarantee that platform offers.
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            // A failed write, e.g. on a full disk, must not leave its temp file behind: nothing deletes it.
+            tmp.delete()
+            throw t
         }
     }
 
-    /** The stored rule set, or null when the file is missing, from another build, or damaged. */
-    fun read(file: File, appStamp: Long): Snapshot? = readInternal(file, appStamp)
+    /**
+     * The stored rule set, or null when the file is missing, from another build, damaged, or built from
+     * a different set of lists. Such a file is not a cache hit: a list that was turned off would keep
+     * blocking, and a list that was turned on again would stay out, also when its server answers 304.
+     */
+    fun read(file: File, appStamp: Long, listIds: List<String>): Snapshot? {
+        val snapshot = readInternal(file, appStamp) ?: return null
+        return snapshot.takeIf { it.listIds == listIds.sorted() }
+    }
 
     /**
      * Reads a per-list segment. The build stamp is stored but not required: a new APK must not throw away
