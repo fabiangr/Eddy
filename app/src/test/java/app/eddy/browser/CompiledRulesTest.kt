@@ -4,6 +4,7 @@ import app.eddy.browser.privacy.CompiledRules
 import app.eddy.browser.privacy.CosmeticIndex
 import app.eddy.browser.privacy.CosmeticRule
 import app.eddy.browser.privacy.DomainSet
+import app.eddy.browser.privacy.NetworkRules
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -20,8 +21,8 @@ class CompiledRulesTest {
         listIds = listOf("easylist", "easyprivacy"),
         ads = DomainSet.build(listOf("ads.example.com", "doubleclick.net")),
         trackers = DomainSet.build(listOf("tracker.example.org")),
-        adUrls = listOf("||ads.example.com/x.js"),
-        trackerUrls = listOf("||track.example.org^"),
+        adRules = NetworkRules.fromLines(listOf("||ads.example.com/x.js")),
+        trackerRules = NetworkRules.fromLines(listOf("||track.example.org^")),
         cosmetic = CosmeticIndex.build(
             listOf(
                 CosmeticRule(listOf("example.com", "www.example.com"), ".ad-slot", false),
@@ -40,8 +41,11 @@ class CompiledRulesTest {
         assertEquals(listOf("easylist", "easyprivacy"), snapshot.listIds)
         assertEquals(listOf("ads.example.com", "doubleclick.net"), snapshot.ads.toList())
         assertEquals(listOf("tracker.example.org"), snapshot.trackers.toList())
-        assertEquals(listOf("||ads.example.com/x.js"), snapshot.adUrls)
-        assertEquals(listOf("||track.example.org^"), snapshot.trackerUrls)
+        assertEquals(1, snapshot.adRules.size)
+        assertTrue(snapshot.adRules.decision("https://ads.example.com/x.js", "ads.example.com", "example.com", true)!!)
+        // No rule applies is null, not false: only an exception that matched allows a request.
+        assertNull(snapshot.adRules.decision("https://track.example.org/x.js", "track.example.org", "example.com", true))
+        assertTrue(snapshot.trackerRules.decision("https://track.example.org/x.js", "track.example.org", "example.com", true)!!)
         // Two domains, three entries: ".ad-slot" is written for both of them. Exceptions are not
         // selectors that hide anything, so the count that a log line prints leaves ".kept" out.
         assertEquals(2, snapshot.cosmetic.size)
@@ -82,13 +86,50 @@ class CompiledRulesTest {
         // carry nothing but URL or element-hiding rules.
         val urls = tempFile()
         CompiledRules.write(urls, 7L, listOf("urls"), DomainSet.Empty, DomainSet.Empty,
-            listOf("||ads.example.com/x.js"), emptyList(), CosmeticIndex.Empty)
+            NetworkRules.fromLines(listOf("||ads.example.com/x.js")), NetworkRules.Empty, CosmeticIndex.Empty)
         assertEquals(1, CompiledRules.read(urls, 7L, listOf("urls"))!!.ruleCount)
         val hidden = tempFile()
         CompiledRules.write(hidden, 7L, listOf("hide"), DomainSet.Empty, DomainSet.Empty,
-            emptyList(), emptyList(),
+            NetworkRules.Empty, NetworkRules.Empty,
             CosmeticIndex.build(listOf(CosmeticRule(listOf("example.com"), ".ad", false))))
         assertEquals(1, CompiledRules.read(hidden, 7L, listOf("hide"))!!.ruleCount)
+    }
+
+    @Test fun keepsTheUrlRulesAsRules() {
+        // The file stores what the parser made of the line, so a later start does not run the parser over
+        // the list text again. Every field has to survive that: same rule, same decision.
+        val lines = listOf(
+            "||ads.example.com^",
+            "@@||ads.example.com/player.js",
+            "/pagead/*\$script",
+            "||track.example.org^\$third-party,domain=news.example|~paid.news.example",
+            "/AdServe/*\$match-case,1p",
+        )
+        val file = tempFile()
+        CompiledRules.write(file, 7L, listOf("urls"), DomainSet.Empty, DomainSet.Empty,
+            NetworkRules.fromLines(lines), NetworkRules.Empty, CosmeticIndex.Empty)
+        val read = CompiledRules.read(file, 7L, listOf("urls"))!!
+        assertEquals(5, read.adRules.size)
+        val written = NetworkRules.fromLines(lines)
+        // url, page host, third party, request type
+        val probes = listOf(
+            listOf("https://ads.example.com/x.js", "example.com", "true", "0"),
+            listOf("https://ads.example.com/player.js", "example.com", "true", "0"),
+            listOf("https://news.example/pagead/banner.js", "news.example", "true", "1"),
+            listOf("https://news.example/pagead/banner.png", "news.example", "true", "2"),
+            listOf("https://ads.example.com/x.js", "ads.example.com", "false", "0"),
+            listOf("https://track.example.org/x.js", "news.example", "true", "0"),
+            listOf("https://track.example.org/x.js", "paid.news.example", "true", "0"),
+            listOf("https://cdn.example/adserve/x", "example.com", "true", "0"),
+        )
+        for ((url, page, third, type) in probes) {
+            val host = url.substringAfter("://").substringBefore('/')
+            assertEquals(
+                "same decision for \$url on \$page",
+                written.decision(url, host, page, third == "true", type.toInt()),
+                read.adRules.decision(url, host, page, third == "true", type.toInt()),
+            )
+        }
     }
 
     @Test fun aTruncatedFileIsIgnored() {

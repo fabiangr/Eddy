@@ -29,6 +29,14 @@ internal object CompiledRules {
 
     private const val VERSION = 3
 
+    /** One bit each, so a rule costs one int for its flags instead of three booleans. */
+    private const val EXCEPTION = 1
+    private const val IMPORTANT = 2
+    private const val MATCH_CASE = 4
+
+    /** Every type bit set: what a rule without a type option allows. */
+    private const val ALL_TYPES = 2047
+
     /** Larger than any real list: a corrupt counter must not make us allocate gigabytes. */
     private const val MAX_COUNT = 2_000_000
 
@@ -60,15 +68,15 @@ internal object CompiledRules {
         val listIds: List<String>,
         val ads: DomainSet,
         val trackers: DomainSet,
-        val adUrls: List<String>,
-        val trackerUrls: List<String>,
+        val adRules: NetworkRules,
+        val trackerRules: NetworkRules,
         val cosmetic: CosmeticRules,
     ) {
         /**
          * Rules of every kind, which is what the list screen reports for a list. Counting only the
          * domains would call a list with nothing but URL or element-hiding rules empty.
          */
-        val ruleCount: Int get() = ads.size + trackers.size + adUrls.size + trackerUrls.size + cosmetic.size
+        val ruleCount: Int get() = ads.size + trackers.size + adRules.size + trackerRules.size + cosmetic.size
     }
 
     /**
@@ -81,8 +89,8 @@ internal object CompiledRules {
         listIds: List<String>,
         ads: DomainSet,
         trackers: DomainSet,
-        adUrls: List<String>,
-        trackerUrls: List<String>,
+        adRules: NetworkRules,
+        trackerRules: NetworkRules,
         cosmetic: CosmeticRules,
     ) {
         // Its own temp file and an atomic replace: two rule sets can be compiled at the same time (a
@@ -96,8 +104,8 @@ internal object CompiledRules {
                 for (id in listIds.sorted()) out.str(id)
                 writeDomainSet(out, ads)
                 writeDomainSet(out, trackers)
-                writeStrings(out, adUrls)
-                writeStrings(out, trackerUrls)
+                writeRules(out, adRules)
+                writeRules(out, trackerRules)
                 writeCosmetic(out, cosmetic)
             }
             try {
@@ -142,10 +150,10 @@ internal object CompiledRules {
                 repeat(source.count()) { ids.add(source.str()) }
                 val ads = source.domainSet()
                 val trackers = source.domainSet()
-                val adUrls = source.strings()
-                val trackerUrls = source.strings()
+                val adRules = source.rules()
+                val trackerRules = source.rules()
                 val cosmetic = source.cosmetic()
-                Snapshot(ids, ads, trackers, adUrls, trackerUrls, cosmetic)
+                Snapshot(ids, ads, trackers, adRules, trackerRules, cosmetic)
             }
         }.getOrNull()
     }
@@ -162,6 +170,30 @@ internal object CompiledRules {
     private fun writeStrings(out: DataOutputStream, values: Collection<String>) {
         out.writeInt(values.size)
         for (value in values) out.str(value)
+    }
+
+    /**
+     * The URL rules as the parser left them: flags, type mask, the party test, the regex source and the page
+     * filters. Storing the line text again would mean parsing it again on every start, which is the one cost
+     * this file exists to remove.
+     */
+    private fun writeRules(out: DataOutputStream, rules: NetworkRules) {
+        out.writeInt(rules.size)
+        rules.forEachRule { rule ->
+            var flags = 0
+            if (rule.exception) flags = flags or EXCEPTION
+            if (rule.important) flags = flags or IMPORTANT
+            if (rule.matchCase) flags = flags or MATCH_CASE
+            out.writeInt(flags)
+            out.writeInt(rule.types)
+            out.writeInt(when (rule.thirdParty) { null -> -1; true -> 1; false -> 0 })
+            out.str(rule.domain ?: "")
+            out.str(rule.token ?: "")
+            out.writeInt(rule.anchor)
+            out.str(rule.source)
+            writeStrings(out, rule.includedPages)
+            writeStrings(out, rule.excludedPages)
+        }
     }
 
     private fun DataOutputStream.str(value: String) {
@@ -299,6 +331,31 @@ internal object CompiledRules {
             val list = ArrayList<String>(count)
             repeat(count) { list.add(str()) }
             return list
+        }
+
+        /** Reads the URL rules back as rules: nothing here runs the parser over list text. */
+        fun rules(): NetworkRules {
+            val count = count()
+            if (count == 0) return NetworkRules.Empty
+            val rules = ArrayList<NetworkRule>(count)
+            repeat(count) {
+                val flags = int()
+                val types = int()
+                require(types in 1..ALL_TYPES) { "types" }
+                val thirdParty = when (int()) { 1 -> true; 0 -> false; else -> null }
+                val domain = str().takeIf { it.isNotEmpty() }
+                val token = str().takeIf { it.isNotEmpty() }
+                val anchor = int()
+                require(anchor in 0..2) { "anchor" }
+                val source = str()
+                val included = strings()
+                val excluded = strings()
+                rules.add(
+                    NetworkRule(domain, flags and EXCEPTION != 0, flags and IMPORTANT != 0, token, source, anchor,
+                        flags and MATCH_CASE != 0, types, thirdParty, included, excluded),
+                )
+            }
+            return NetworkRules(rules)
         }
 
         fun domainSet(): DomainSet {

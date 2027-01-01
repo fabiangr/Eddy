@@ -1,21 +1,61 @@
 package app.eddy.browser.privacy
 
 /** Conservative subset of Adblock network syntax. Unsupported options never become broader blocks. */
-internal class NetworkRule private constructor(
+/**
+ * One network rule, already parsed. The fields are readable on purpose: the compiled file stores the
+ * parser result, so a later start rebuilds the rule without running the parser over the list text again.
+ * Two lists that carry the same line must not double it, which is what [key] is for.
+ */
+internal class NetworkRule internal constructor(
     val domain: String?,
     val exception: Boolean,
     val important: Boolean,
     /** Letters-and-digits run every matching URL contains whole; null when the pattern has none. */
     val token: String?,
-    private val expression: String,
-    private val matchCase: Boolean,
-    private val types: Int,
-    private val thirdParty: Boolean?,
-    private val includedPages: List<String>,
-    private val excludedPages: List<String>,
+    /** The pattern without its anchor and without its options: what the file stores. */
+    internal val source: String,
+    /** Where [source] has to start matching; see the anchor constants. */
+    internal val anchor: Int,
+    internal val matchCase: Boolean,
+    internal val types: Int,
+    internal val thirdParty: Boolean?,
+    internal val includedPages: List<String>,
+    internal val excludedPages: List<String>,
 ) {
+
+    /** Identity of the rule: everything the parser decided, so the merge can drop a repeated line. */
+    internal fun key(): String = buildString {
+        append(if (exception) '@' else '+').append(types).append(',')
+        append(thirdParty).append(',').append(if (important) '!' else '.').append(if (matchCase) 'C' else 'c')
+        append(',').append(domain).append(',').append(token).append(',').append(anchor)
+        append(',').append(source)
+        for (page in includedPages) append(",in:").append(page)
+        for (page in excludedPages) append(",ex:").append(page)
+    }
     // Big lists hold thousands of rules for hosts a user never visits; compile each only when first needed.
-    private val pattern by lazy { if (matchCase) Regex(expression) else Regex(expression, RegexOption.IGNORE_CASE) }
+    private val pattern by lazy {
+        val expression = expression()
+        if (matchCase) Regex(expression) else Regex(expression, RegexOption.IGNORE_CASE)
+    }
+
+    /**
+     * The regex for [source]. Built on the first request that needs it, not when the file is read: storing
+     * this string would have made the compiled file 2 MB bigger, and most rules never match anything.
+     */
+    private fun expression(): String = buildString {
+        when (anchor) {
+            HOST -> append("^[a-z][a-z0-9+.-]*://(?:[^/?#]+\\.)?")
+            START -> append('^')
+        }
+        source.forEachIndexed { index, char ->
+            when (char) {
+                '*' -> append(".*")
+                '^' -> append("(?:[^a-zA-Z0-9_.%\\\\-]|$)")
+                '|' -> if (index == source.lastIndex) append('$') else append("\\|")
+                else -> append(Regex.escape(char.toString()))
+            }
+        }
+    }
 
     fun matches(url: String, pageHost: String, thirdParty: Boolean, type: Int = 0): Boolean =
         typeMatches(type) && (this.thirdParty == null || this.thirdParty == thirdParty) &&
@@ -38,6 +78,15 @@ internal class NetworkRule private constructor(
         const val WEBSOCKET = 512
         const val OTHER = 1024
         private const val ALL = 2047
+
+        /** Source starts after the host: `||ads.example.com` matches that host and its subdomains. */
+        internal const val HOST = 0
+
+        /** Source is anchored at the start of the URL: `|https://track.`. */
+        internal const val START = 1
+
+        /** Source matches anywhere in the URL: `/pagead/`. */
+        internal const val PLAIN = 2
         private val TYPE_OPTIONS = mapOf(
             "script" to SCRIPT, "image" to IMAGE, "stylesheet" to STYLESHEET, "css" to STYLESHEET,
             "xmlhttprequest" to XHR, "xhr" to XHR, "subdocument" to SUBDOCUMENT, "frame" to SUBDOCUMENT,
@@ -130,20 +179,13 @@ internal class NetworkRule private constructor(
             // Slash-delimited regular expressions need a separate engine; do not reinterpret them as literals.
             if (body.startsWith('/') && body.endsWith('/')) return null
             val source = if (domain != null) body.drop(2) else body.removePrefix("|")
-            val expression = buildString {
-                if (domain != null) append("^[a-z][a-z0-9+.-]*://(?:[^/?#]+\\.)?")
-                else if (body.startsWith('|')) append('^')
-                source.forEachIndexed { index, char ->
-                    when (char) {
-                        '*' -> append(".*")
-                        '^' -> append("(?:[^a-zA-Z0-9_.%\\-]|$)")
-                        '|' -> if (index == source.lastIndex) append('$') else append("\\|")
-                        else -> append(Regex.escape(char.toString()))
-                    }
-                }
+            val anchor = when {
+                domain != null -> HOST
+                body.startsWith('|') -> START
+                else -> PLAIN
             }
             val token = if (domain == null) tokenOf(body) else null
-            return NetworkRule(domain, exception, important, token, expression, matchCase, types, thirdParty, included, excluded)
+            return NetworkRule(domain, exception, important, token, source, anchor, matchCase, types, thirdParty, included, excluded)
         }
     }
 }
@@ -151,15 +193,21 @@ internal class NetworkRule private constructor(
 /**
  * Rules are indexed by host, or for host-less rules by a token their URL must contain, so a request only tries
  * the few rules that could match it instead of a whole subscription.
+ *
+ * Built from parsed rules, never from text on the start path: [fromLines] is for the download, [merge] joins
+ * what the segments hold. Parsing 14 600 list lines cost 1 300 ms on the tablet, building the index out of
+ * stored records costs a fraction of that.
  */
-internal class NetworkRules(lines: Iterable<String>) {
+internal class NetworkRules internal constructor(private val rules: List<NetworkRule>) {
     private val byDomain = HashMap<String, MutableList<NetworkRule>>()
     private val byToken = HashMap<String, MutableList<NetworkRule>>()
     private val untokened = ArrayList<NetworkRule>()
 
+    /** Number of rules, for diagnostics and for the merged file. */
+    val size: Int get() = rules.size
+
     init {
-        for (line in lines) {
-            val rule = NetworkRule.parse(line) ?: continue
+        for (rule in rules) {
             when {
                 rule.domain != null -> byDomain.getOrPut(rule.domain) { ArrayList(1) }.add(rule)
                 rule.token != null -> byToken.getOrPut(rule.token) { ArrayList(1) }.add(rule)
@@ -167,6 +215,9 @@ internal class NetworkRules(lines: Iterable<String>) {
             }
         }
     }
+
+    /** Every rule once, in the order the lists had them: writing them to the file needs exactly that. */
+    fun forEachRule(action: (NetworkRule) -> Unit) = rules.forEach(action)
 
     /** true blocks, false allows (an exception matched), null means no rule applies. */
     fun decision(url: String, host: String, pageHost: String, thirdParty: Boolean, type: Int = 0): Boolean? {
@@ -197,5 +248,24 @@ internal class NetworkRules(lines: Iterable<String>) {
             }
         }
         return if (allowed) false else if (blocked) true else null
+    }
+
+    companion object {
+        val Empty = NetworkRules(emptyList())
+
+        /** Parses list text. The expensive path, and the one a start no longer takes. */
+        fun fromLines(lines: Iterable<String>): NetworkRules {
+            val rules = ArrayList<NetworkRule>()
+            for (line in lines) NetworkRule.parse(line)?.let(rules::add)
+            return if (rules.isEmpty()) Empty else NetworkRules(rules)
+        }
+
+        /** Union of several sets: two overlapping lists carry the same line twice. */
+        fun merge(sets: Iterable<NetworkRules>): NetworkRules {
+            val seen = HashSet<String>()
+            val rules = ArrayList<NetworkRule>()
+            for (set in sets) set.forEachRule { rule -> if (seen.add(rule.key())) rules.add(rule) }
+            return if (rules.isEmpty()) Empty else NetworkRules(rules)
+        }
     }
 }
