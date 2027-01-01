@@ -109,14 +109,18 @@ runtime permissions, external apps, fullscreen video) leaves the ViewModel as a 
 - **Second account tabs.** Use one more, permanent WebView profile, so a site can be signed in to two
   accounts at once. History, bookmarks, site settings and saved passwords stay shared. The menu hides them
   on WebViews without multi-profile support.
-- **Blocking.** Lists are parsed once and cached on disk, then matched on WebView's IO thread in
-  `shouldInterceptRequest`. Domain rules (hosts files, domain lists, `||domain^`) block third-party
-  requests only. URL rules with paths can also block a site's own ad scripts, and they honour `@@`
-  exceptions, `$domain=` and `$third-party`. A built-in stylesheet hides common ad slots, and the
-  lists add each site's own: domain-scoped `##` rules are indexed by host and injected as a
-  document-start script, so a slot the request blocker emptied disappears before it paints. YouTube
-  gets its own ad-stripping script. Per-site switch, custom lists, daily background refresh via
-  `JobScheduler`.
+- **Blocking.** Each list is parsed once and written to disk as a compiled file: hosts as one sorted
+  blob, URL rules as records, hiding rules as selectors per host. A start reads that file (6.6 MB in
+  about 0.3 s on a 2020 tablet) instead of parsing the lists again (about 2 s), and the daily
+  refresh asks each list for its ETag, so only a list that changed is parsed and merged. Matching
+  runs on WebView's IO thread in `shouldInterceptRequest` and costs about 30 µs per request on that
+  tablet; a rule is decoded and its pattern compiled once per session, not per request. Domain
+  rules (hosts files, domain lists, `||domain^`) block third-party requests only. URL rules with
+  paths can also block a site's own ad scripts, and they honour `@@` exceptions, `$domain=` and
+  `$third-party`. A built-in stylesheet hides common ad slots, and the lists add each site's own:
+  domain-scoped `##` rules are indexed by host and injected as a document-start script, so a slot
+  the request blocker emptied disappears before it paints. YouTube gets its own ad-stripping script.
+  Per-site switch, custom lists, daily background refresh via `JobScheduler`.
 - **Downloads.** Own resumable HTTP engine (Range/ETag) with a foreground service; finished files are
   published to `Downloads` through MediaStore. Pause/resume, retry, speed, notifications.
 - **Welcome tour.** First launch shows a five-step tour with a hero shape that morphs as you swipe. Theme, colours, search engine and toolbar position apply to the real settings live. It is skipped when the app opens from a link, and Settings > About can replay it.
