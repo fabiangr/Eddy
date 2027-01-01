@@ -35,12 +35,7 @@ import java.util.zip.GZIPInputStream
  */
 class ContentBlocker(private val context: Context, private val scope: CoroutineScope) {
 
-    private data class Rules(val ads: DomainSet, val trackers: DomainSet,
-        val adRules: NetworkRules = NetworkRules.Empty,
-        val trackerRules: NetworkRules = NetworkRules.Empty,
-        val cosmetic: CosmeticRules = CosmeticIndex.Empty)
-
-    @Volatile private var rules = Rules(DomainSet.Empty, DomainSet.Empty)
+    @Volatile private var rules = RuleSet.Empty
     /** Bumped whenever [rules] is replaced; see [cosmeticGeneration]. */
     @Volatile private var generation = 0
     private val _generations = MutableStateFlow(0)
@@ -117,13 +112,13 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
             }
             // The bundled lists are parsed here and handed on to the merge below, so a start that finds no
             // merged file opens them once instead of twice.
-            val bundled = HashMap<String, CompiledRules.Snapshot>()
+            val bundled = HashMap<String, RuleSet>()
             if (firstLoad.count > 0L) {
                 for (list in lists) {
                     if (!list.enabled || !list.url.startsWith(ASSET_PREFIX)) continue
                     parseAsset(list)?.let { bundled[list.id] = it }
                 }
-                install(merge(bundled.values.toList()).toRules())
+                install(merge(bundled.values.toList()))
                 firstLoad.countDown()
             }
             rebuild(lists, bundled)
@@ -135,11 +130,11 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
      * app update and on the first start that finds no merged file. [bundled] holds the lists the caller has
      * already parsed out of the APK for the first load.
      */
-    private fun rebuild(lists: List<FilterList>, bundled: Map<String, CompiledRules.Snapshot> = emptyMap()) {
+    private fun rebuild(lists: List<FilterList>, bundled: Map<String, RuleSet> = emptyMap()) {
         val enabled = lists.filter { it.enabled }
         // A write that was killed leaves its temporary file behind; nothing else would remove it.
         CompiledRules.deleteTemporaries(cacheDir)
-        val snapshots = ArrayList<CompiledRules.Snapshot>(enabled.size)
+        val snapshots = ArrayList<RuleSet>(enabled.size)
         for (list in enabled) {
             if (list.url.startsWith(ASSET_PREFIX)) {
                 (bundled[list.id] ?: parseAsset(list))?.let(snapshots::add)
@@ -161,31 +156,19 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
                 }.onFailure { Log.w("ContentBlocker", "list ${list.id} not readable: $it") }
             }
         }
-        val merged = merge(snapshots)
-        val ids = enabledIds(lists)
-        runCatching { CompiledRules.write(mergedFile(), buildStamp(), ids, merged.ads, merged.trackers,
-            merged.adRules, merged.trackerRules, merged.cosmetic) }
+        val merged = merge(snapshots).withIds(enabledIds(lists))
+        runCatching { CompiledRules.write(mergedFile(), buildStamp(), merged) }
             .onFailure { Log.w("ContentBlocker", "rule set not compiled: $it", it) }
         // Load the file back and use what a cold start would use: same memory, and the write is proven.
         if (!loadCompiled(lists)) {
             Log.w("ContentBlocker", "merged set not readable right after writing it")
-            install(merged.toRules())
+            install(merged)
         }
     }
 
-    /** The parsed lists merged into one: what a rule set is made of, before it becomes [Rules]. */
-    private class Merged(
-        val ads: DomainSet,
-        val trackers: DomainSet,
-        val adRules: NetworkRules,
-        val trackerRules: NetworkRules,
-        val cosmetic: CosmeticRules,
-    ) {
-        fun toRules() = Rules(ads, trackers, adRules, trackerRules, cosmetic)
-    }
-
     /** Bundles the parsed lists into one editable set; the same merge a list update runs. */
-    private fun merge(snapshots: List<CompiledRules.Snapshot>): Merged = Merged(
+    private fun merge(snapshots: List<RuleSet>): RuleSet = RuleSet(
+        emptyList(),
         ads = DomainSet.merge(snapshots.map { it.ads }),
         trackers = DomainSet.merge(snapshots.map { it.trackers }),
         adRules = NetworkRules.merge(snapshots.map { it.adRules }),
@@ -193,7 +176,7 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
         cosmetic = CosmeticIndex.merge(snapshots.map { it.cosmetic }),
     )
 
-    private fun install(next: Rules) {
+    private fun install(next: RuleSet) {
         rules = next
         generation++
         _generations.value = generation
@@ -265,12 +248,11 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
     /** What the server said about the version we hold, so the next check can be a conditional GET. */
     private fun etagFile(list: FilterList) = File(cacheDir, "${fileId(list)}.etag")
 
-    private fun writeSegment(list: FilterList, snapshot: CompiledRules.Snapshot) {
-        CompiledRules.write(segmentFile(list), buildStamp(), listOf(list.id), snapshot.ads, snapshot.trackers,
-            snapshot.adRules, snapshot.trackerRules, snapshot.cosmetic)
+    private fun writeSegment(list: FilterList, set: RuleSet) {
+        CompiledRules.write(segmentFile(list), buildStamp(), set.withIds(listOf(list.id)))
         // Written here as well, so a list migrated from a text cache does not show up as 0 rules until
         // its next download, and so the number in the settings is rules instead of source lines.
-        ruleCountFile(list).writeText(snapshot.ruleCount.toString())
+        ruleCountFile(list).writeText(set.ruleCount.toString())
     }
 
     /** The whole rule set as written by the last rebuild: nothing in it depends on the page. */
@@ -294,7 +276,7 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
         // file is what makes the alternative - a stamp inside every segment - more expensive than the risk.
         if (file.lastModified() < newerSegmentTime(lists)) return false
         val snapshot = CompiledRules.read(file, buildStamp(), enabledIds(lists)) ?: return false
-        install(Rules(snapshot.ads, snapshot.trackers, snapshot.adRules, snapshot.trackerRules, snapshot.cosmetic))
+        install(snapshot)
         return true
     }
 
@@ -323,20 +305,20 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
 
     private fun textCacheFile(list: FilterList): File? = legacyFiles(list).firstOrNull { it.isFile }
 
-    private fun parseAsset(list: FilterList): CompiledRules.Snapshot? = runCatching {
+    private fun parseAsset(list: FilterList): RuleSet? = runCatching {
         context.assets.open(list.url.removePrefix(ASSET_PREFIX)).bufferedReader().use { reader ->
             parse(reader.lineSequence(), list.tracker)
         }
     }.onFailure { Log.w("ContentBlocker", "list ${list.id} not readable: $it") }.getOrNull()
 
-    private fun parseText(file: File, tracker: Boolean): CompiledRules.Snapshot =
+    private fun parseText(file: File, tracker: Boolean): RuleSet =
         file.bufferedReader().use { reader -> parse(reader.lineSequence(), tracker) }
 
     /**
      * One pass over one list. Cosmetic rules, domains and URL rules are tried in that order: a line belongs
      * to exactly one of them, and every parser is strict about what it accepts.
      */
-    private fun parse(lines: Sequence<String>, tracker: Boolean): CompiledRules.Snapshot {
+    private fun parse(lines: Sequence<String>, tracker: Boolean): RuleSet {
         val ads = HashSet<String>()
         val trackers = HashSet<String>()
         val adRules = ArrayList<NetworkRule>()
@@ -354,9 +336,9 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
                 else NetworkRule.parse(line)?.let(rules::add)
             }
         }
-        return CompiledRules.Snapshot(
-            emptyList(), DomainSet.build(ads), DomainSet.build(trackers), NetworkRules(adRules),
-            NetworkRules(trackerRules), CosmeticIndex.build(cosmetic),
+        return RuleSet(
+            emptyList(), DomainSet.build(ads), DomainSet.build(trackers), NetworkRules.of(adRules),
+            NetworkRules.of(trackerRules), CosmeticIndex.build(cosmetic),
         )
     }
 

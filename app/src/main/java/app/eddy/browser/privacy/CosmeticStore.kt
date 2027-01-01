@@ -36,7 +36,7 @@ internal class CosmeticStore(
             val exception = payload[at].toInt() != 0
             at += 1
             if (at + 4 > end) return null
-            val length = readInt(at)
+            val length = readInt(payload, at)
             at += 4
             // A damaged length must cost one rule, not a page: the offsets were checked, the entries are not.
             if (length < 0 || at + length > end) return null
@@ -45,10 +45,6 @@ internal class CosmeticStore(
         }
         return entries
     }
-
-    private fun readInt(at: Int): Int =
-        (payload[at].toInt() and 0xFF shl 24) or (payload[at + 1].toInt() and 0xFF shl 16) or
-            (payload[at + 2].toInt() and 0xFF shl 8) or (payload[at + 3].toInt() and 0xFF)
 
     companion object {
         /**

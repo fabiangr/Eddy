@@ -1,7 +1,11 @@
 package app.eddy.browser.privacy
 
-/** Conservative subset of Adblock network syntax. Unsupported options never become broader blocks. */
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+
 /**
+ * Conservative subset of Adblock network syntax. Unsupported options never become broader blocks.
+ *
  * One network rule, already parsed. The fields are readable on purpose: the compiled file stores the
  * parser result, so a later start rebuilds the rule without running the parser over the list text again.
  * Two lists that carry the same line must not double it, which is what [key] is for.
@@ -57,6 +61,23 @@ internal class NetworkRule internal constructor(
         }
     }
 
+    /** The rule as bytes: what the compiled file stores, so a later start does not parse the line again. */
+    internal fun writeTo(out: DataOutputStream) {
+        var flags = 0
+        if (exception) flags = flags or EXCEPTION
+        if (important) flags = flags or IMPORTANT
+        if (matchCase) flags = flags or MATCH_CASE
+        out.writeInt(flags)
+        out.writeInt(types)
+        out.writeInt(when (thirdParty) { null -> -1; true -> 1; false -> 0 })
+        out.writeInt(anchor)
+        writeString(out, domain)
+        writeString(out, token)
+        writeString(out, source)
+        writePages(out, includedPages)
+        writePages(out, excludedPages)
+    }
+
     fun matches(url: String, pageHost: String, thirdParty: Boolean, type: Int = 0): Boolean =
         typeMatches(type) && (this.thirdParty == null || this.thirdParty == thirdParty) &&
             (includedPages.isEmpty() || includedPages.any { within(pageHost, it) }) &&
@@ -96,6 +117,73 @@ internal class NetworkRule internal constructor(
         private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp")
         private val FONT_EXT = setOf("woff", "woff2", "ttf", "otf", "eot")
         private val MEDIA_EXT = setOf("mp4", "webm", "mp3", "m4a", "ogg", "wav", "m3u8", "mpd")
+
+        private const val EXCEPTION = 1
+        private const val IMPORTANT = 2
+        private const val MATCH_CASE = 4
+
+        /** No rule names more pages than this in `$domain=`; the bound keeps a damaged count from sizing an array. */
+        private const val MAX_PAGES = 10_000
+
+        internal fun writeString(out: DataOutputStream, value: String?) {
+            if (value == null) {
+                out.writeInt(-1)
+                return
+            }
+            val bytes = value.toByteArray(Charsets.UTF_8)
+            out.writeInt(bytes.size)
+            out.write(bytes)
+        }
+
+        private fun writePages(out: DataOutputStream, pages: List<String>) {
+            out.writeInt(pages.size)
+            for (page in pages) writeString(out, page)
+        }
+
+        /**
+         * Reads a rule that [writeTo] wrote, straight out of the payload at [at]. A field that runs past the end
+         * of the payload throws: [RulePayload.read] turns that into a rule that is skipped.
+         */
+        internal fun read(payload: ByteArray, at: Int): NetworkRule {
+            var cursor = at
+            fun int(): Int {
+                val value = readInt(payload, cursor)
+                cursor += 4
+                return value
+            }
+            // Null stays null: a rule without a host is not a rule with an empty host.
+            fun string(): String? {
+                val length = int()
+                if (length < 0) return null
+                val value = String(payload, cursor, length, Charsets.UTF_8)
+                cursor += length
+                return value
+            }
+            fun strings(): List<String> {
+                // A count out of the payload is bounded like every other count in the file: without this a
+                // damaged int would size an ArrayList before the first page name is read.
+                val count = int()
+                require(count in 0..MAX_PAGES) { "pages" }
+                if (count == 0) return emptyList()
+                val list = ArrayList<String>(count)
+                repeat(count) { list.add(string().orEmpty()) }
+                return list
+            }
+            val flags = int()
+            val types = int()
+            require(types in 1..ALL) { "types" }
+            val party = int()
+            val thirdParty = if (party == -1) null else party == 1
+            val anchor = int()
+            require(anchor in 0..2) { "anchor" }
+            val domain = string()
+            val token = string()
+            val source = string().orEmpty()
+            val included = strings()
+            val excluded = strings()
+            return NetworkRule(domain, flags and EXCEPTION != 0, flags and IMPORTANT != 0, token, source, anchor,
+                flags and MATCH_CASE != 0, types, thirdParty, included, excluded)
+        }
 
         private fun within(host: String, domain: String) = host == domain || host.endsWith(".$domain")
 
@@ -194,39 +282,31 @@ internal class NetworkRule internal constructor(
  * Rules are indexed by host, or for host-less rules by a token their URL must contain, so a request only tries
  * the few rules that could match it instead of a whole subscription.
  *
- * Built from parsed rules, never from text on the start path: [fromLines] is for the download, [merge] joins
- * what the segments hold. Parsing 14 600 list lines cost 1 300 ms on the tablet, building the index out of
- * stored records costs a fraction of that.
+ * The rules themselves stay bytes ([payload]). [byDomain], [byToken] and [untokened] hold positions into it, and
+ * a rule becomes an object only when a request reaches it: building 14 600 of them at every start cost a second
+ * on the tablet, while a session touches a few dozen rules at most. [CosmeticStore] reads the lists the same
+ * way, and this is the same idea one level up.
  */
-internal class NetworkRules internal constructor(private val rules: List<NetworkRule>) {
-    private val byDomain = HashMap<String, MutableList<NetworkRule>>()
-    private val byToken = HashMap<String, MutableList<NetworkRule>>()
-    private val untokened = ArrayList<NetworkRule>()
-
+internal class NetworkRules internal constructor(
+    internal val payload: RulePayload,
+    internal val byDomain: Map<String, IntArray>,
+    internal val byToken: Map<String, IntArray>,
+    internal val untokened: IntArray,
+) {
     /** Number of rules, for diagnostics and for the merged file. */
-    val size: Int get() = rules.size
-
-    init {
-        for (rule in rules) {
-            when {
-                rule.domain != null -> byDomain.getOrPut(rule.domain) { ArrayList(1) }.add(rule)
-                rule.token != null -> byToken.getOrPut(rule.token) { ArrayList(1) }.add(rule)
-                else -> untokened.add(rule)
-            }
-        }
-    }
-
-    /** Every rule once, in the order the lists had them: writing them to the file needs exactly that. */
-    fun forEachRule(action: (NetworkRule) -> Unit) = rules.forEach(action)
+    val size: Int get() = payload.size
 
     /** true blocks, false allows (an exception matched), null means no rule applies. */
     fun decision(url: String, host: String, pageHost: String, thirdParty: Boolean, type: Int = 0): Boolean? {
         var blocked = false
         var allowed = false
         // Returns true when an $important block matched: it wins over every exception.
-        fun scan(rules: List<NetworkRule>?): Boolean {
-            rules?.forEach { rule ->
-                if (!rule.matches(url, pageHost, thirdParty, type)) return@forEach
+        fun scan(positions: IntArray?): Boolean {
+            if (positions == null) return false
+            for (position in positions) {
+                // A rule whose bytes do not decode is skipped: one damaged rule costs one rule, not the page.
+                val rule = payload.read(position) ?: continue
+                if (!rule.matches(url, pageHost, thirdParty, type)) continue
                 if (rule.exception) allowed = true else if (rule.important) return true else blocked = true
             }
             return false
@@ -242,8 +322,8 @@ internal class NetworkRules internal constructor(private val rules: List<Network
             val seen = HashSet<String>()
             NetworkRule.runs(lower) { start, end ->
                 if (end - start >= 3) {
-                    val t = lower.substring(start, end)
-                    if (seen.add(t) && scan(byToken[t])) return true
+                    val token = lower.substring(start, end)
+                    if (seen.add(token) && scan(byToken[token])) return true
                 }
             }
         }
@@ -251,21 +331,108 @@ internal class NetworkRules internal constructor(private val rules: List<Network
     }
 
     companion object {
-        val Empty = NetworkRules(emptyList())
+        val Empty = NetworkRules(RulePayload.Empty, emptyMap(), emptyMap(), IntArray(0))
+
+        /**
+         * Serialises parsed rules into the payload a start reads back, and indexes them on the way: the index
+         * has to be stored too, or reading it would mean decoding every rule again.
+         */
+        fun of(rules: List<NetworkRule>): NetworkRules {
+            if (rules.isEmpty()) return Empty
+            val byDomain = HashMap<String, MutableList<Int>>()
+            val byToken = HashMap<String, MutableList<Int>>()
+            val untokened = ArrayList<Int>()
+            for ((index, rule) in rules.withIndex()) {
+                when {
+                    rule.domain != null -> byDomain.getOrPut(rule.domain) { ArrayList(1) }.add(index)
+                    rule.token != null -> byToken.getOrPut(rule.token) { ArrayList(1) }.add(index)
+                    else -> untokened.add(index)
+                }
+            }
+            return NetworkRules(
+                RulePayload.of(rules), toPositions(byDomain), toPositions(byToken), untokened.toIntArray(),
+            )
+        }
 
         /** Parses list text. The expensive path, and the one a start no longer takes. */
-        fun fromLines(lines: Iterable<String>): NetworkRules {
-            val rules = ArrayList<NetworkRule>()
-            for (line in lines) NetworkRule.parse(line)?.let(rules::add)
-            return if (rules.isEmpty()) Empty else NetworkRules(rules)
-        }
+        fun fromLines(lines: Iterable<String>): NetworkRules = of(lines.mapNotNull { NetworkRule.parse(it) })
 
         /** Union of several sets: two overlapping lists carry the same line twice. */
         fun merge(sets: Iterable<NetworkRules>): NetworkRules {
             val seen = HashSet<String>()
             val rules = ArrayList<NetworkRule>()
-            for (set in sets) set.forEachRule { rule -> if (seen.add(rule.key())) rules.add(rule) }
-            return if (rules.isEmpty()) Empty else NetworkRules(rules)
+            for (set in sets) {
+                for (index in 0 until set.size) {
+                    val rule = set.payload.read(index) ?: continue
+                    if (seen.add(rule.key())) rules.add(rule)
+                }
+            }
+            return of(rules)
+        }
+
+        private fun toPositions(index: Map<String, MutableList<Int>>): Map<String, IntArray> =
+            if (index.isEmpty()) emptyMap() else index.mapValues { it.value.toIntArray() }
+    }
+}
+
+/** Reads a big-endian int out of a payload. The one place that knows the byte order of the compiled file. */
+internal fun readInt(data: ByteArray, at: Int): Int =
+    ((data[at].toInt() and 0xFF) shl 24) or ((data[at + 1].toInt() and 0xFF) shl 16) or
+        ((data[at + 2].toInt() and 0xFF) shl 8) or (data[at + 3].toInt() and 0xFF)
+
+/**
+ * The rules of one set as bytes: one payload, plus where each rule starts in it. The file stores exactly this,
+ * and a rule is decoded only when a request asks for it.
+ */
+internal class RulePayload(private val data: ByteArray, private val offsets: IntArray) {
+
+    val size: Int get() = offsets.size - 1
+
+    /**
+     * One slot per rule, filled on first use: a rule holds its compiled pattern in a lazy field, so the object
+     * has to outlive the request. Without this a session with 14 600 rules would compile the same regex again
+     * for every request that reaches it. Two threads may decode the same index at once and write the same
+     * value; references are published atomically.
+     */
+    private val decoded = arrayOfNulls<NetworkRule>(size)
+
+    /**
+     * The rule at [index], or null when its bytes do not decode: one damaged rule costs one rule. Same answer
+     * as [CosmeticStore.entries] gives for a damaged selector, so the caller never sees a throw from this file.
+     */
+    fun read(index: Int): NetworkRule? {
+        // An index outside the payload is damaged data like any other; it must not become an array access.
+        if (index !in decoded.indices) return null
+        return decoded[index] ?: decode(index)
+    }
+
+    private fun decode(index: Int): NetworkRule? =
+        runCatching { NetworkRule.read(data, offsets[index]) }.getOrNull()?.also { decoded[index] = it }
+
+    /** Count, blob, offsets: the layout of one rule set in the compiled file. */
+    fun writeTo(out: DataOutputStream) {
+        out.writeInt(size)
+        out.writeInt(data.size)
+        out.write(data)
+        for (offset in offsets) out.writeInt(offset)
+    }
+
+    companion object {
+        val Empty = RulePayload(ByteArray(0), intArrayOf(0))
+
+        /** The rules one after another, with the offset of each of them. */
+        fun of(rules: List<NetworkRule>): RulePayload {
+            if (rules.isEmpty()) return Empty
+            val bytes = ByteArrayOutputStream(rules.size * 48)
+            val offsets = IntArray(rules.size + 1)
+            val out = DataOutputStream(bytes)
+            for ((index, rule) in rules.withIndex()) {
+                offsets[index] = bytes.size()
+                rule.writeTo(out)
+            }
+            out.flush()
+            offsets[rules.size] = bytes.size()
+            return RulePayload(bytes.toByteArray(), offsets)
         }
     }
 }

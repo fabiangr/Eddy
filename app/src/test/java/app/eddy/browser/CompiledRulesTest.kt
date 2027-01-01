@@ -5,6 +5,7 @@ import app.eddy.browser.privacy.CosmeticIndex
 import app.eddy.browser.privacy.CosmeticRule
 import app.eddy.browser.privacy.DomainSet
 import app.eddy.browser.privacy.NetworkRules
+import app.eddy.browser.privacy.RuleSet
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,16 +19,18 @@ class CompiledRulesTest {
 
     private fun write(file: File, stamp: Long = 7L) = CompiledRules.write(
         file, stamp,
-        listIds = listOf("easylist", "easyprivacy"),
-        ads = DomainSet.build(listOf("ads.example.com", "doubleclick.net")),
-        trackers = DomainSet.build(listOf("tracker.example.org")),
-        adRules = NetworkRules.fromLines(listOf("||ads.example.com/x.js")),
-        trackerRules = NetworkRules.fromLines(listOf("||track.example.org^")),
-        cosmetic = CosmeticIndex.build(
-            listOf(
-                CosmeticRule(listOf("example.com", "www.example.com"), ".ad-slot", false),
-                CosmeticRule(emptyList(), "#banner", false),
-                CosmeticRule(listOf("example.com"), ".kept", true),
+        RuleSet(
+            listIds = listOf("easylist", "easyprivacy"),
+            ads = DomainSet.build(listOf("ads.example.com", "doubleclick.net")),
+            trackers = DomainSet.build(listOf("tracker.example.org")),
+            adRules = NetworkRules.fromLines(listOf("||ads.example.com/x.js")),
+            trackerRules = NetworkRules.fromLines(listOf("||track.example.org^")),
+            cosmetic = CosmeticIndex.build(
+                listOf(
+                    CosmeticRule(listOf("example.com", "www.example.com"), ".ad-slot", false),
+                    CosmeticRule(emptyList(), "#banner", false),
+                    CosmeticRule(listOf("example.com"), ".kept", true),
+                ),
             ),
         ),
     )
@@ -85,13 +88,13 @@ class CompiledRulesTest {
         // A download used to call a list empty when it had no domains, which threw away the lists that
         // carry nothing but URL or element-hiding rules.
         val urls = tempFile()
-        CompiledRules.write(urls, 7L, listOf("urls"), DomainSet.Empty, DomainSet.Empty,
-            NetworkRules.fromLines(listOf("||ads.example.com/x.js")), NetworkRules.Empty, CosmeticIndex.Empty)
+        CompiledRules.write(urls, 7L, RuleSet(listOf("urls"), DomainSet.Empty, DomainSet.Empty,
+            NetworkRules.fromLines(listOf("||ads.example.com/x.js")), NetworkRules.Empty, CosmeticIndex.Empty))
         assertEquals(1, CompiledRules.read(urls, 7L, listOf("urls"))!!.ruleCount)
         val hidden = tempFile()
-        CompiledRules.write(hidden, 7L, listOf("hide"), DomainSet.Empty, DomainSet.Empty,
+        CompiledRules.write(hidden, 7L, RuleSet(listOf("hide"), DomainSet.Empty, DomainSet.Empty,
             NetworkRules.Empty, NetworkRules.Empty,
-            CosmeticIndex.build(listOf(CosmeticRule(listOf("example.com"), ".ad", false))))
+            CosmeticIndex.build(listOf(CosmeticRule(listOf("example.com"), ".ad", false)))))
         assertEquals(1, CompiledRules.read(hidden, 7L, listOf("hide"))!!.ruleCount)
     }
 
@@ -106,8 +109,8 @@ class CompiledRulesTest {
             "/AdServe/*\$match-case,1p",
         )
         val file = tempFile()
-        CompiledRules.write(file, 7L, listOf("urls"), DomainSet.Empty, DomainSet.Empty,
-            NetworkRules.fromLines(lines), NetworkRules.Empty, CosmeticIndex.Empty)
+        CompiledRules.write(file, 7L, RuleSet(listOf("urls"), DomainSet.Empty, DomainSet.Empty,
+            NetworkRules.fromLines(lines), NetworkRules.Empty, CosmeticIndex.Empty))
         val read = CompiledRules.read(file, 7L, listOf("urls"))!!
         assertEquals(5, read.adRules.size)
         val written = NetworkRules.fromLines(lines)

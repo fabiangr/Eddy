@@ -16,8 +16,8 @@ import java.nio.file.StandardCopyOption
  *
  * A cold start used to spend its time turning text into rules: extracting 281 000 domains, validating them,
  * parsing 14 000 network rules and 28 000 element-hiding rules. None of that changes between two starts with
- * the same lists, so the result is stored here: front-coded domain sets, the network rules as their line
- * text and the element hiding grouped by domain.
+ * the same lists, so the result is stored here: front-coded domain sets, the network rules as one payload
+ * with an offset table and their index beside it, and the element hiding grouped by domain.
  *
  * The same layout is written once per list as well (`<id>.v3.seg`). A list update then parses only the list
  * that changed and merges the segments, instead of turning all 9 MB of list text into rules again.
@@ -28,14 +28,6 @@ import java.nio.file.StandardCopyOption
 internal object CompiledRules {
 
     private const val VERSION = 3
-
-    /** One bit each, so a rule costs one int for its flags instead of three booleans. */
-    private const val EXCEPTION = 1
-    private const val IMPORTANT = 2
-    private const val MATCH_CASE = 4
-
-    /** Every type bit set: what a rule without a type option allows. */
-    private const val ALL_TYPES = 2047
 
     /** Larger than any real list: a corrupt counter must not make us allocate gigabytes. */
     private const val MAX_COUNT = 2_000_000
@@ -64,35 +56,11 @@ internal object CompiledRules {
 
     fun segmentName(listId: String) = "$listId.v$VERSION.seg"
 
-    class Snapshot(
-        val listIds: List<String>,
-        val ads: DomainSet,
-        val trackers: DomainSet,
-        val adRules: NetworkRules,
-        val trackerRules: NetworkRules,
-        val cosmetic: CosmeticRules,
-    ) {
-        /**
-         * Rules of every kind, which is what the list screen reports for a list. Counting only the
-         * domains would call a list with nothing but URL or element-hiding rules empty.
-         */
-        val ruleCount: Int get() = ads.size + trackers.size + adRules.size + trackerRules.size + cosmetic.size
-    }
-
     /**
      * Writes [file] atomically. [appStamp] ties the file to the installed build: the bundled lists live in
      * the APK, so a new version may ship different ones without touching the downloaded lists.
      */
-    fun write(
-        file: File,
-        appStamp: Long,
-        listIds: List<String>,
-        ads: DomainSet,
-        trackers: DomainSet,
-        adRules: NetworkRules,
-        trackerRules: NetworkRules,
-        cosmetic: CosmeticRules,
-    ) {
+    fun write(file: File, appStamp: Long, set: RuleSet) {
         // Its own temp file and an atomic replace: two rule sets can be compiled at the same time (a
         // reload and a list update), and neither may delete the other's finished file.
         val tmp = File.createTempFile(file.name, ".tmp", file.parentFile)
@@ -100,13 +68,13 @@ internal object CompiledRules {
             DataOutputStream(BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { out ->
                 out.writeInt(VERSION)
                 out.writeLong(appStamp)
-                out.writeInt(listIds.size)
-                for (id in listIds.sorted()) out.str(id)
-                writeDomainSet(out, ads)
-                writeDomainSet(out, trackers)
-                writeRules(out, adRules)
-                writeRules(out, trackerRules)
-                writeCosmetic(out, cosmetic)
+                out.writeInt(set.listIds.size)
+                for (id in set.listIds.sorted()) out.str(id)
+                writeDomainSet(out, set.ads)
+                writeDomainSet(out, set.trackers)
+                writeRules(out, set.adRules)
+                writeRules(out, set.trackerRules)
+                writeCosmetic(out, set.cosmetic)
             }
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -127,18 +95,18 @@ internal object CompiledRules {
      * a different set of lists. Such a file is not a cache hit: a list that was turned off would keep
      * blocking, and a list that was turned on again would stay out, also when its server answers 304.
      */
-    fun read(file: File, appStamp: Long, listIds: List<String>): Snapshot? {
-        val snapshot = readInternal(file, appStamp) ?: return null
-        return snapshot.takeIf { it.listIds == listIds.sorted() }
+    fun read(file: File, appStamp: Long, listIds: List<String>): RuleSet? {
+        val set = readInternal(file, appStamp) ?: return null
+        return set.takeIf { it.listIds == listIds.sorted() }
     }
 
     /**
      * Reads a per-list segment. The build stamp is stored but not required: a new APK must not throw away
      * the parsed lists, or the user loses blocking until the next download.
      */
-    fun readSegment(file: File): Snapshot? = readInternal(file, null)
+    fun readSegment(file: File): RuleSet? = readInternal(file, null)
 
-    private fun readInternal(file: File, appStamp: Long?): Snapshot? {
+    private fun readInternal(file: File, appStamp: Long?): RuleSet? {
         if (!file.isFile) return null
         return runCatching {
             RandomAccessFile(file, "r").use { handle ->
@@ -153,7 +121,7 @@ internal object CompiledRules {
                 val adRules = source.rules()
                 val trackerRules = source.rules()
                 val cosmetic = source.cosmetic()
-                Snapshot(ids, ads, trackers, adRules, trackerRules, cosmetic)
+                RuleSet(ids, ads, trackers, adRules, trackerRules, cosmetic)
             }
         }.getOrNull()
     }
@@ -167,32 +135,24 @@ internal object CompiledRules {
         for (block in set.blocks) out.writeInt(block)
     }
 
-    private fun writeStrings(out: DataOutputStream, values: Collection<String>) {
-        out.writeInt(values.size)
-        for (value in values) out.str(value)
-    }
-
     /**
-     * The URL rules as the parser left them: flags, type mask, the party test, the regex source and the page
-     * filters. Storing the line text again would mean parsing it again on every start, which is the one cost
-     * this file exists to remove.
+     * The URL rules as one payload plus the index into it. The index is written as well: reading it back is
+     * what keeps a start from decoding 14 600 rules that no request will ever ask for.
      */
     private fun writeRules(out: DataOutputStream, rules: NetworkRules) {
-        out.writeInt(rules.size)
-        rules.forEachRule { rule ->
-            var flags = 0
-            if (rule.exception) flags = flags or EXCEPTION
-            if (rule.important) flags = flags or IMPORTANT
-            if (rule.matchCase) flags = flags or MATCH_CASE
-            out.writeInt(flags)
-            out.writeInt(rule.types)
-            out.writeInt(when (rule.thirdParty) { null -> -1; true -> 1; false -> 0 })
-            out.str(rule.domain ?: "")
-            out.str(rule.token ?: "")
-            out.writeInt(rule.anchor)
-            out.str(rule.source)
-            writeStrings(out, rule.includedPages)
-            writeStrings(out, rule.excludedPages)
+        rules.payload.writeTo(out)
+        writeIndex(out, rules.byDomain)
+        writeIndex(out, rules.byToken)
+        out.writeInt(rules.untokened.size)
+        for (position in rules.untokened) out.writeInt(position)
+    }
+
+    private fun writeIndex(out: DataOutputStream, index: Map<String, IntArray>) {
+        out.writeInt(index.size)
+        for ((key, positions) in index) {
+            out.str(key)
+            out.writeInt(positions.size)
+            for (position in positions) out.writeInt(position)
         }
     }
 
@@ -325,53 +285,51 @@ internal object CompiledRules {
             return String(bytes, Charsets.UTF_8)
         }
 
-        fun strings(): List<String> {
-            val count = count()
-            if (count == 0) return emptyList()
-            val list = ArrayList<String>(count)
-            repeat(count) { list.add(str()) }
-            return list
-        }
-
-        /** Reads the URL rules back as rules: nothing here runs the parser over list text. */
-        fun rules(): NetworkRules {
-            val count = count()
-            if (count == 0) return NetworkRules.Empty
-            val rules = ArrayList<NetworkRule>(count)
-            repeat(count) {
-                val flags = int()
-                val types = int()
-                require(types in 1..ALL_TYPES) { "types" }
-                val thirdParty = when (int()) { 1 -> true; 0 -> false; else -> null }
-                val domain = str().takeIf { it.isNotEmpty() }
-                val token = str().takeIf { it.isNotEmpty() }
-                val anchor = int()
-                require(anchor in 0..2) { "anchor" }
-                val source = str()
-                val included = strings()
-                val excluded = strings()
-                rules.add(
-                    NetworkRule(domain, flags and EXCEPTION != 0, flags and IMPORTANT != 0, token, source, anchor,
-                        flags and MATCH_CASE != 0, types, thirdParty, included, excluded),
-                )
-            }
-            return NetworkRules(rules)
-        }
-
+        /** The mirror of [writeDomainSet]: count, blob, blocks. */
         fun domainSet(): DomainSet {
+            // All three fields are read even when there are no hosts: the next section starts right after.
             val count = count()
             val data = bytes(length())
             val blocks = ints(count())
-            if (count == 0) return DomainSet.Empty
             return DomainSet.of(data, blocks, count)
+        }
+
+        /** Reads the URL rules back as payload plus index; no rule object is built here. */
+        fun rules(): NetworkRules {
+            // An empty set is written like any other, so it is read like any other: the next rule set
+            // follows right behind it.
+            val count = count()
+            val payload = bytes(length())
+            val offsets = ints(count + 1)
+            require(offsets[count] == payload.size) { "rules" }
+            // A rule is decoded only when a request reaches it, so the damage a broken file can cause is
+            // caught here: the offsets have to climb, and the last one closes the payload.
+            for (index in 0 until count) require(offsets[index] <= offsets[index + 1]) { "rules" }
+            val byDomain = index()
+            val byToken = index()
+            val untokened = ints(count())
+            if (count == 0) return NetworkRules.Empty
+            return NetworkRules(RulePayload(payload, offsets), byDomain, byToken, untokened)
+        }
+
+        /** One index: a key and the positions of the rules filed under it. */
+        private fun index(): Map<String, IntArray> {
+            val entries = count()
+            if (entries == 0) return emptyMap()
+            val map = HashMap<String, IntArray>(entries * 2)
+            repeat(entries) {
+                val key = str()
+                map[key] = ints(count())
+            }
+            return map
         }
 
         fun cosmetic(): CosmeticRules {
             val selectors = count()
-            if (selectors == 0) return CosmeticIndex.Empty
             val domains = domainSet()
             val offsets = ints(count())
             val payload = bytes(length())
+            if (selectors == 0) return CosmeticIndex.Empty
             require(CosmeticStore.isValid(domains, offsets, payload)) { "damaged" }
             return CosmeticStore(domains, offsets, payload, selectors)
         }
@@ -399,5 +357,39 @@ internal object CompiledRules {
         private companion object {
             const val MAX_BYTES = 64 shl 20
         }
+    }
+}
+
+/**
+ * One rule set: the merged parse of the lists, or the parse of a single list when a segment is written.
+ *
+ * [listIds] names the lists it was built from. Their order does not matter: [CompiledRules.write] stores them
+ * sorted, and [CompiledRules.read] compares them with the sorted ids of the lists that are switched on. A set
+ * that has not been filed yet carries an empty list: the parse does not decide the identity, the caller does.
+ */
+internal class RuleSet(
+    val listIds: List<String>,
+    val ads: DomainSet,
+    val trackers: DomainSet,
+    val adRules: NetworkRules,
+    val trackerRules: NetworkRules,
+    val cosmetic: CosmeticRules,
+) {
+    /**
+     * Rules of every kind, which is what the list screen reports for a list. Counting only the domains would
+     * call a list with nothing but URL or element-hiding rules empty.
+     */
+    val ruleCount: Int get() = ads.size + trackers.size + adRules.size + trackerRules.size + cosmetic.size
+
+    /**
+     * The same rules, filed under [ids]: a segment is one list, the merged set is every enabled list. The parse
+     * does not decide the identity of a set, so it is set here and nowhere else.
+     */
+    fun withIds(ids: List<String>): RuleSet =
+        if (listIds == ids) this else RuleSet(ids, ads, trackers, adRules, trackerRules, cosmetic)
+
+    companion object {
+        val Empty = RuleSet(emptyList(), DomainSet.Empty, DomainSet.Empty, NetworkRules.Empty, NetworkRules.Empty,
+            CosmeticIndex.Empty)
     }
 }

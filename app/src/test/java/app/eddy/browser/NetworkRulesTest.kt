@@ -3,6 +3,7 @@ package app.eddy.browser
 import app.eddy.browser.privacy.ContentBlocker
 import app.eddy.browser.privacy.NetworkRule
 import app.eddy.browser.privacy.NetworkRules
+import app.eddy.browser.privacy.RulePayload
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -89,5 +90,20 @@ class NetworkRulesTest {
         // The token must appear whole: a longer run around it is not a match.
         assertNull(rules.decision("https://a.com/mypagead/x", "a.com", "a.com", false))
         assertEquals(true, rules.decision("https://a.com/x1y/z", "a.com", "a.com", false))
+    }
+
+    @Test fun aRuleIsDecodedOnceAndKept() {
+        // The rule holds its compiled pattern in a lazy field, so the object has to stay: a new one per request
+        // would compile the same regex again on every request that reaches that rule.
+        val rules = NetworkRules.fromLines(listOf("/pagead/*"))
+        assertSame(rules.payload.read(0), rules.payload.read(0))
+    }
+
+    @Test fun aRuleThatDoesNotDecodeIsSkipped() {
+        // Four bytes are a flags field without the rest of the rule: the payload is damaged, the set is not.
+        // A start reads the bytes back as they are, so the damage reaches the request that asks for the rule.
+        val broken = NetworkRules(RulePayload(byteArrayOf(0, 0, 0, 1), intArrayOf(0)), emptyMap(), emptyMap(),
+            intArrayOf(0))
+        assertNull(broken.decision("https://ads.example.com/x.js", "ads.example.com", "example.com", true))
     }
 }
