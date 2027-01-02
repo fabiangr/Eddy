@@ -164,4 +164,42 @@ class CompiledRulesTest {
         file.writeBytes(bytes.copyOf(bytes.size - 1))
         assertNull(CompiledRules.read(file, 7L, listOf("easylist", "easyprivacy")))
     }
+
+    @Test fun aLengthBeyondTheFileIsRefusedBeforeItAllocates() {
+        // The length fields come out of the file: a corrupt one used to size an array of up to 64 MB before
+        // the read noticed the file had ended. What is left of the file is the real bound, and asking for it
+        // is one call.
+        val file = tempFile()
+        write(file)
+        val bytes = file.readBytes()
+        // 4 bytes version, 8 bytes stamp, 4 bytes list count: the first list id's length starts at 16.
+        val huge = 1 shl 26
+        bytes[16] = (huge ushr 24).toByte()
+        bytes[17] = (huge ushr 16).toByte()
+        bytes[18] = (huge ushr 8).toByte()
+        bytes[19] = huge.toByte()
+        file.writeBytes(bytes)
+        assertNull(CompiledRules.read(file, 7L, listOf("easylist", "easyprivacy")))
+    }
+
+    @Test fun aCompleteFileIsReadableAndATruncatedOneIsNot() {
+        // What the download asks before it sends an ETag: a segment it cannot parse has to be fetched again,
+        // or the list answers 304 for ever. Two reads, not a full parse of the file.
+        val file = tempFile()
+        write(file)
+        assertTrue(CompiledRules.isReadable(file))
+        val bytes = file.readBytes()
+        // The end marker is what a write that was killed never gets to write.
+        file.writeBytes(bytes.copyOf(bytes.size - 8))
+        assertFalse(CompiledRules.isReadable(file))
+    }
+
+    @Test fun aSegmentOfAnotherVersionIsNotReadable() {
+        val file = tempFile()
+        write(file)
+        val bytes = file.readBytes()
+        bytes[3] = (bytes[3].toInt() + 1).toByte()
+        file.writeBytes(bytes)
+        assertFalse(CompiledRules.isReadable(file))
+    }
 }

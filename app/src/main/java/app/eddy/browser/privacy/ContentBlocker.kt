@@ -355,7 +355,7 @@ class ContentBlocker(private val context: Context, private val scope: CoroutineS
             // Only ask conditionally when we still hold a readable parse of that list: a segment we
             // cannot read would answer 304 for ever, and the list would stay missing until it changes
             // upstream.
-            val segmentReadable = CompiledRules.readSegment(segmentFile(list)) != null
+            val segmentReadable = CompiledRules.isReadable(segmentFile(list))
             val stored = etag.takeIf { segmentReadable && it.isFile }?.readText()?.trim().orEmpty()
             if (stored.isNotEmpty()) conn.setRequestProperty("If-None-Match", stored)
             if (conn.responseCode == HttpURLConnection.HTTP_NOT_MODIFIED) return false

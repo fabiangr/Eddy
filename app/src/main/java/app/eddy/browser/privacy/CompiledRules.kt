@@ -36,6 +36,15 @@ internal object CompiledRules {
     private const val STALE_TEMP_MS = 60L * 60 * 1000
 
     /**
+     * Last bytes of every file this format writes: what tells a complete file from one that was cut off.
+     * [read] demands them and [isReadable] reads them instead of the whole file, so "complete" means the
+     * same thing in both places.
+     */
+    private const val END = 0x436F6D70696C6564L
+    private const val END_SIZE = 8L
+    private const val HEADER_SIZE = 12L
+
+    /**
      * Removes temporary files a killed write left behind. [write] deletes its own when it fails, but a process
      * that dies mid-write leaves one, and nothing else would ever remove it. Only files older than
      * [STALE_TEMP_MS] are touched: a write that runs right now keeps its file.
@@ -75,6 +84,7 @@ internal object CompiledRules {
                 writeRules(out, set.adRules)
                 writeRules(out, set.trackerRules)
                 writeCosmetic(out, set.cosmetic)
+                out.writeLong(END)
             }
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -106,6 +116,24 @@ internal object CompiledRules {
      */
     fun readSegment(file: File): RuleSet? = readInternal(file, null)
 
+    /**
+     * True when [file] is a file of this format that ends where it says it ends: the version it starts with
+     * and [END] it closes with, two reads instead of the whole file. The caller asks this before it sends an
+     * ETag - a segment that does not read has to be downloaded again instead of answered with 304.
+     */
+    fun isReadable(file: File): Boolean {
+        if (!file.isFile || file.length() < HEADER_SIZE + END_SIZE) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { handle ->
+                val source = Source(handle.channel)
+                source.int() == VERSION && run {
+                    handle.seek(handle.length() - END_SIZE)
+                    source.long() == END
+                }
+            }
+        }.getOrDefault(false)
+    }
+
     private fun readInternal(file: File, appStamp: Long?): RuleSet? {
         if (!file.isFile) return null
         return runCatching {
@@ -121,6 +149,9 @@ internal object CompiledRules {
                 val adRules = source.rules()
                 val trackerRules = source.rules()
                 val cosmetic = source.cosmetic()
+                // The last section ends where the write ended: a file cut off in its payload is refused
+                // here, not answered with a rule set that is missing its tail.
+                require(source.long() == END) { "end" }
                 RuleSet(ids, ads, trackers, adRules, trackerRules, cosmetic)
             }
         }.getOrNull()
@@ -343,6 +374,9 @@ internal object CompiledRules {
         fun bytes(length: Int): ByteArray {
             require(length in 0..MAX_BYTES) { "damaged" }
             if (length == 0) return ByteArray(0)
+            // The length comes out of the file, and what the file has left is the only bound that matters:
+            // without this check a corrupt int allocates up to MAX_BYTES before the read fails.
+            require(length.toLong() <= channel.size() - channel.position()) { "damaged" }
             val array = ByteArray(length)
             readFully(ByteBuffer.wrap(array))
             return array
