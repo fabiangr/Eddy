@@ -4,6 +4,7 @@ import app.eddy.browser.privacy.CosmeticRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,10 +21,25 @@ class CosmeticRuleTest {
         assertEquals(listOf("a.com", "b.com"), rule.domains)
     }
 
-    @Test fun parsesGenericRules() {
-        val rule = CosmeticRule.parse("##.generic")!!
-        assertTrue(rule.domains.isEmpty())
-        assertEquals(".generic", rule.selector)
+    @Test fun rejectsGenericRules() {
+        // A rule without a domain applies to every site, and Eddy does not apply those: a few thousand
+        // selectors per page would blow the style payload, and EasyList's `@@||reddit.com^$generichide`
+        // assumes they are absent. Rejected before the selector is looked at — the standard lists carry
+        // about 14 000 of them per start.
+        assertNull(CosmeticRule.parse("##.generic"))
+        assertNull(CosmeticRule.parse("#@#.generic"))
+        assertNull(CosmeticRule.parse("  ##.generic  "))
+    }
+
+    @Test fun rejectsAGenericScriptlet() {
+        assertNull(CosmeticRule.parse("##+js(set-constant, x, false)"))
+    }
+
+    @Test fun refusesARuleWithoutDomain() {
+        // The type carries the decision: a rule this feature can use names at least one domain.
+        assertThrows(IllegalArgumentException::class.java) {
+            CosmeticRule(emptyList(), ".generic", false)
+        }
     }
 
     @Test fun parsesExceptions() {
@@ -61,7 +77,7 @@ class CosmeticRuleTest {
 
     @Test fun keepsCombinators() {
         // 552 EasyList and 124 EasyList Germany rules use '>' as the child combinator.
-        assertEquals(".banner-img > .pbl", CosmeticRule.parse("##.banner-img > .pbl")!!.selector)
+        assertEquals(".banner-img > .pbl", CosmeticRule.parse("example.com##.banner-img > .pbl")!!.selector)
         assertEquals("div.a~div.b", CosmeticRule.parse("example.com##div.a~div.b")!!.selector)
     }
 

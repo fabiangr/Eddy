@@ -52,12 +52,6 @@ class CosmeticIndexTest {
         assertNull(index("golem.de##.slot").css(""))
     }
 
-    @Test fun skipsGenericRules() {
-        val index = index("##.generic")
-        assertEquals(0, index.size)
-        assertNull(index.css("golem.de"))
-    }
-
     @Test fun countsSelectors() {
         assertEquals(3, index("golem.de##.a", "golem.de#@#.b", "a.com,b.com##.c").size)
     }

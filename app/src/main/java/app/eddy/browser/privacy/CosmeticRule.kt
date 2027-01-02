@@ -5,15 +5,21 @@ package app.eddy.browser.privacy
  *
  * Scriptlets, procedural filters and style rules are rejected instead of approximated: running foreign
  * JavaScript or half-understanding a procedural filter would be worse than leaving the slot alone.
- * Generic rules (`##selector` with no domain) parse fine but are not injected; see [CosmeticIndex.build].
+ * Generic rules (`##selector` with no domain) are rejected too: they apply to every site, and Eddy does not
+ * apply those, so parsing them only to have the index drop them again was waste (see [parse]).
  */
 internal class CosmeticRule(
-    /** Empty for a generic rule. One rule can name many domains: `a.com,b.com##.ad`. */
+    /** The domains this rule was written for; never empty, a generic rule is not one. `a.com,b.com##.ad`. */
     val domains: List<String>,
     val selector: String,
     /** `#@#`: the domains un-hide [selector] again. */
     val exception: Boolean,
 ) {
+    init {
+        // The decision lives in [parse]: a rule without a domain would apply everywhere.
+        require(domains.isNotEmpty()) { "a generic hiding rule has no domain" }
+    }
+
     companion object {
         private const val HIDE = "##"
         private const val UNHIDE = "#@#"
@@ -31,13 +37,15 @@ internal class CosmeticRule(
             val marker = if (unhide >= 0 && (hide < 0 || unhide < hide)) UNHIDE else HIDE
             val at = line.indexOf(marker)
             if (at < 0) return null
+            val domainText = line.substring(0, at).trim()
+            // A generic rule applies to every site, and Eddy does not apply those: thousands of selectors per
+            // page would blow the style payload, and EasyList's `@@||reddit.com^$generichide` assumes they are
+            // absent. Rejected before the selector is validated — the standard lists carry about 14 000 of
+            // them per start, and they are the larger half of what those lines used to cost.
+            if (domainText.isEmpty()) return null
             val selector = line.substring(at + marker.length).trim()
             if (!validSelector(selector)) return null
-            val domainText = line.substring(0, at).trim()
-            val domains = when {
-                domainText.isEmpty() -> emptyList()
-                else -> domainList(domainText) ?: return null
-            }
+            val domains = domainList(domainText) ?: return null
             return CosmeticRule(domains, selector, marker == UNHIDE)
         }
 
@@ -85,7 +93,7 @@ internal class CosmeticRule(
         /**
          * Unparsable entries are dropped one by one: lists mix wildcards (`tripadvisor.*`) into long
          * domain lists, and one bad entry must not take the usable domains down with it.
-         * Null means the rule as a whole is unusable; an empty list means it is a generic rule.
+         * Null means the rule as a whole is unusable — no usable domain is left.
          */
         private fun domainList(text: String): List<String>? {
             val kept = LinkedHashSet<String>()

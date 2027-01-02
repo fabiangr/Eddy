@@ -20,13 +20,13 @@ internal class CosmeticIndex(private val byDomain: Map<String, List<CosmeticRule
         val Empty = CosmeticIndex(emptyMap())
 
         /**
-         * Generic rules (no domain) stay out on purpose: a few thousand selectors per page would blow the
-         * payload budget, and EasyList's `@@||reddit.com^$generichide` assumes they are not applied.
+         * Generic rules (no domain) never reach this point: [CosmeticRule.parse] rejects them, because a few
+         * thousand selectors per page would blow the payload budget and EasyList's
+         * `@@||reddit.com^$generichide` assumes they are not applied.
          */
         fun build(rules: Iterable<CosmeticRule>): CosmeticIndex {
             val selectors: HashMap<String, LinkedHashSet<CosmeticRules.Entry>> = HashMap()
             for (rule in rules) {
-                if (rule.domains.isEmpty()) continue
                 for (domain in rule.domains) {
                     selectors.getOrPut(domain) { LinkedHashSet() }.add(CosmeticRules.Entry(rule.selector, rule.exception))
                 }

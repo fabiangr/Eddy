@@ -28,7 +28,7 @@ class CompiledRulesTest {
             cosmetic = CosmeticIndex.build(
                 listOf(
                     CosmeticRule(listOf("example.com", "www.example.com"), ".ad-slot", false),
-                    CosmeticRule(emptyList(), "#banner", false),
+                    CosmeticRule(listOf("example.org"), "#banner", false),
                     CosmeticRule(listOf("example.com"), ".kept", true),
                 ),
             ),
@@ -49,14 +49,15 @@ class CompiledRulesTest {
         // No rule applies is null, not false: only an exception that matched allows a request.
         assertNull(snapshot.adRules.decision("https://track.example.org/x.js", "track.example.org", "example.com", true))
         assertTrue(snapshot.trackerRules.decision("https://track.example.org/x.js", "track.example.org", "example.com", true)!!)
-        // Two domains, three entries: ".ad-slot" is written for both of them. Exceptions are not
-        // selectors that hide anything, so the count that a log line prints leaves ".kept" out.
-        assertEquals(2, snapshot.cosmetic.size)
+        // Three entries: ".ad-slot" is written for example.com and www.example.com, "#banner" for a third
+        // domain. Exceptions are not selectors that hide anything, so the count a log line prints leaves
+        // ".kept" out.
+        assertEquals(3, snapshot.cosmetic.size)
         assertEquals(".ad-slot{display:none!important}", snapshot.cosmetic.css("example.com"))
         assertEquals(".ad-slot{display:none!important}", snapshot.cosmetic.css("www.example.com"))
         // The un-hiding form flips, so a lost flag would hide what the list un-hides.
         assertTrue(snapshot.cosmetic.entries("example.com")!!.any { it.selector == ".kept" && it.exception })
-        // Rules without a domain stay out; ":has()" rules go to their own style node.
+        // Rules without a domain never get here; ":has()" rules go to their own style node.
         assertEquals(1, snapshot.cosmetic.entries("example.com")!!.count { it.selector == ".ad-slot" })
         assertNull(snapshot.cosmetic.cssHas("example.com"))
     }
